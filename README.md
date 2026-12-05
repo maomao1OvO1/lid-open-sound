@@ -210,41 +210,51 @@
 
 ## 一句话原理
 
-**睡眠时进程会被系统冻结，但墙钟照走**——所以用"两次循环之间的时间间隔突然变大"来判断刚唤醒；再等 `LogonUI.exe` 消失（解锁完成）才播放；播放前等声卡就绪，并用 `PlaySync` 的耗时验证"是不是真的播出去了"。
+**订阅 WMI 电源事件拿到"真的睡醒了"**，再等 `LogonUI.exe` 消失（解锁完成、你到了桌面）才播放；播放走 WASAPI 直渲，并用**端点峰值表**确认样本真的到了声卡——`PlaySync` 的耗时骗人，峰值表不骗人。
 
-## 为什么不能用 Windows 电源事件（三条实测结论）
+## 电源事件：哪条路能走通（四条实测）
 
-直觉方案是订阅 `SystemEvents.PowerModeChanged`，但在**隐藏窗口运行的 PowerShell** 里完全收不到：
+直觉方案是订阅 `SystemEvents.PowerModeChanged`，但在**隐藏窗口运行的 PowerShell** 里收不到：
 
 | 方案 | 实测结果 |
 |---|---|
-| `Register-ObjectEvent SystemEvents.PowerModeChanged` | 日志只有启动行，没有 Suspend/Resume |
+| `Register-ObjectEvent SystemEvents.PowerModeChanged` | 收不到，日志只有启动行，没有 Suspend/Resume |
 | 加隐藏 Form + `[System.Windows.Forms.Application]::Run($form)` 提供消息泵 | 仍然收不到 |
-| `Register-WmiEvent Win32_PowerManagementEvent -Action` | 仍然收不到（`while{Start-Sleep}` 死循环时 `-Action` 脚本块不会被调度） |
+| `Register-WmiEvent Win32_PowerManagementEvent -Action { ... }` | 收不到（`while{Start-Sleep}` 死循环里 `-Action` 脚本块不会被调度） |
+| **`Register-WmiEvent`（不带 `-Action`）+ `Wait-Event` 阻塞等待** | ✅ **稳定收到**，`EventType 7` 就是 Resume |
 
-结论：别在电源事件上浪费时间。这不是配置问题，是隐藏进程没有消息泵 + 死循环阻塞了脚本块调度。
+结论修正：**不是"不能用电源事件"，而是不能用 `-Action` 那种写法**。把主循环从"死循环轮询"改成"阻塞在 `Wait-Event` 上"，事件就照常送达。本项目现行版本正是这条路。
 
-## 最终方案：墙钟间隙检测
+## 最终方案：WMI 电源事件 + 等解锁
 
-核心 20 行：
+核心 15 行：
 
 ```powershell
-$lastCheck = [DateTime]::UtcNow
-while ($true) {
-    Start-Sleep -Milliseconds 700
-    $now = [DateTime]::UtcNow
-    $gap = ($now - $lastCheck).TotalSeconds
-    $lastCheck = $now
+Register-WmiEvent -Class Win32_PowerManagementEvent -SourceIdentifier 'LidOpenPower' | Out-Null
 
-    if ($gap -ge 2.2) {
-        # 进程被冻结过 —— 刚从睡眠恢复
+while ($true) {
+    $e = Wait-Event -SourceIdentifier 'LidOpenPower' -Timeout 5   # 阻塞等，不轮询
+    if (-not $e) { continue }
+    if ($e.SourceEventArgs.NewEvent.EventType -eq 7) {
+        # 真的 Resume —— 等解锁、预热、播放、峰值校验
     }
+    Remove-Event -EventIdentifier $e.EventIdentifier
 }
 ```
 
-正常循环间隔 0.7 秒，突然出现 ≥2.2 秒的间隔只可能是进程被冻结过。**不需要任何系统事件、不需要固件上报、与机型和驱动无关。**
+### 为什么放弃了墙钟间隙检测
 
-> 为什么不读 ACPI 盖子状态？因为不少机型固件根本不上报开盖事件（LidSound 自己的 FAQ 就承认"极少数机型固件不上报开盖状态，功能会静默禁用"）。墙钟方案绕开了这个问题：只要能睡眠恢复，就能用。
+旧版用"循环间隔 ≥2.2 秒就当成刚唤醒"：
+
+```powershell
+Start-Sleep -Milliseconds 500
+$gap = ($now - $lastCheck).TotalSeconds
+if ($gap -ge 2.2) { # 进程被冻结过 —— 刚从睡眠恢复 }
+```
+
+问题在于**机器一忙、或者低优先级进程被系统挂起一下，间隔同样会变大**，于是脚本在任何时刻都可能误判为"刚睡醒"并播放。
+
+实测旧版日志：`WAKE detected` **297 次**，真实唤醒 `RESUME` 只有 **8 次**，一天播放 **137 次**——这就是"随机乱响"的根源。WMI 事件只在你真的睡醒时才会来，误报归零。
 
 ## 为什么等到"解锁完成"才播放
 
@@ -258,18 +268,45 @@ WAKE 检测到（gap ≥ 2.2s）
        └─ 5 分钟没人解锁            → 放弃本次唤醒
 ```
 
-这样做的原因：**唤醒后 HDA 声卡要好几秒才真正出声**。实测唤醒后 4 秒、7 秒播放用户完全听不到，但同一文件手动播放正常——`PlaySync()` 返回 1.2 秒**不代表声音到了耳朵**。等到解锁再播，声卡已经就绪。
+这样做的原因：**唤醒后 HDA 声卡要好几秒才真正出声**。实测唤醒后 4 秒、7 秒播放用户完全听不到，但同一文件手动播放正常——`PlaySync()` 返回 1.2 秒**不代表声音到了耳朵**。等到解锁再播，声卡通常已经就绪；本机实测这一步让"唤醒后第一次播放就成功"从 0 次变成每次都成功，但保险起见播放端仍保留峰值校验与重试（见下一节）。
 
-## 播放可靠性：PlaySync 耗时校验
+## 播放可靠性：端点峰值表校验（`PlaySync` 耗时不可靠）
+
+早期版本用 `PlaySync` 的耗时判断"是否真的播出去"：
 
 ```powershell
-$sw = [Diagnostics.Stopwatch]::StartNew()
-$player.PlaySync()
-$sw.Stop()
-if ($sw.ElapsedMilliseconds -ge 500) { 成功 } else { 设备没就绪，重试 }
+$sw = [Diagnostics.Stopwatch]::StartNew(); $player.PlaySync(); $sw.Stop()
+if ($sw.ElapsedMilliseconds -ge 500) { 认为成功 }
 ```
 
-`PlaySync` 是阻塞调用，正常情况下耗时应约等于音频时长（我们 1.13 秒的文件约 1.2～1.4 秒）。如果耗时远小于该值，说明音频端点根本没接受数据 —— 重试最多 3 次。
+**这个判据是错的**。实测：唤醒后 `PlaySync` 完整跑完 1.2~1.9 秒、返回毫无异常，但端点峰值表始终是 `0.0000`——数据被吞了，用户一点声音都没听到。
+
+可靠判据是 `IAudioMeterInformation::GetPeakValue()`（经 `IMMDevice.Activate` 取到）：
+
+```
+peak = 0       → 样本根本没到端点，继续重试
+peak ≥ 0.01    → 端点真的在渲染，播放成功
+```
+
+现行实现：用 WASAPI `IAudioClient` + `IAudioRenderClient` 把 wav 直渲到默认端点（不再经过 winmm），播放过程中每 40ms 采样一次峰值并取最大值判定。
+
+> 顺带说一个坑：`SoundPlayer`（winmm）与 WASAPI 在"音频引擎没恢复"时都会**报告播放成功却零输出**，所以别指望换 API 能解决唤醒无声，要换的是**判据和时机**。
+
+### 唤醒后音频引擎可能长时间不渲染
+
+本机（ThinkPad T420 / Conexant 声卡）实测：S3 唤醒后 9 秒内，winmm 和 WASAPI 各试 3 次，峰值**全部是 0.0000**；同一文件、同一脚本，等用户回到桌面（本次 7.2 秒）后第一次播放即 `peak=0.9451` 成功。
+
+所以整体流程设计成：
+
+```
+Resume 事件
+  ├─ 等 LogonUI 消失（解锁，最长 180 秒；没锁屏则 15 秒兜底）
+  ├─ WASAPI 静音预热 350ms（把 audiodg 和 DAC 拉起来）
+  ├─ 播放 wav 并采样峰值
+  └─ 峰值仍为 0 → 每 4 秒重试，最长 90 秒 → 音频一恢复就响
+```
+
+这样即便引擎恢复很慢，提示音也不会丢：它会在引擎可用的那一刻播出。
 
 ## 单实例：命名互斥锁
 
@@ -296,7 +333,7 @@ if (-not $mutex.WaitOne(0)) { exit 0 }   # 已有实例在跑，本实例直接�
 
 | 文件 | 作用 | 大小 |
 |---|---|---|
-| `lid-open-sound.ps1` | 主程序：墙钟检测 + LogonUI 判定 + 播放重试 + 单实例锁 | 4.7 KB |
+| `lid-open-sound.ps1` | 主程序：WMI 电源事件 + LogonUI 判定 + WASAPI 直渲 + 峰值校验与重试 + 单实例锁 | 24.9 KB |
 | `run_hidden.vbs` | 隐藏启动主程序（登录自启用它） | 0.4 KB |
 | `install.ps1` | 安装：写 HKCU 自启 + 注册看门狗任务 + 启动 | 2.9 KB |
 | `install.py` | 面向普通人的交互式安装器 / 换音效工具 | 7.6 KB |
@@ -311,16 +348,16 @@ if (-not $mutex.WaitOne(0)) { exit 0 }   # 已有实例在跑，本实例直接�
 
 | 常量 | 值 | 含义 |
 |---|---|---|
-| 主循环间隔 | 700 ms | 检测粒度 |
-| 唤醒判定阈值 | **2.2 秒** | 间隔超过这个值视为被冻结过 |
-| 锁屏轮询 | 500 ms | 检查 `LogonUI.exe` 的频率 |
-| 无锁屏兜底 | 8 秒 | 没出现锁屏时的延迟播放 |
-| 放弃时间 | 300 秒 | 5 分钟没人解锁就不再等 |
-| 播放校验阈值 | 500 ms | `PlaySync` 低于此值视为没真播 |
-| 播放重试 | 3 次，间隔 1.5 秒 | 声卡没就绪时 |
+| 事件等待超时 | 5 秒 | `Wait-Event` 阻塞上限；仅为定期检查手动触发标记（`play-now.flag`） |
+| 锁屏轮询 | 300 ms | 检查 `LogonUI.exe` 的频率 |
+| 等解锁上限 | 180 秒 | 超过就按"没有锁屏"处理 |
+| 无锁屏兜底 | 15 秒 | 没出现锁屏时的延迟播放 |
+| 预热时长 | 350 ms | WASAPI 静音流，把 audio engine / DAC 拉起来 |
+| 峰值判定阈值 | 0.01 | 端点峰值低于此值视为"没出声" |
+| 播放重试 | 每 4 秒一次，最长 90 秒 | 音频引擎没恢复时持续重试 |
 | 看门狗间隔 | 1 分钟 | 计划任务最小粒度 |
 
-调参建议：阈值别低于 1.5 秒，老机器偶有卡顿会误触发；想要"开盖就响"可以把 LogonUI 判定逻辑去掉，但会重新遇到声卡没就绪的问题。
+调参建议：`峰值判定阈值`别调太低，否则会把引擎底噪当成"播放成功"；`最长重试`设得比你自己能忍的等待时间略长即可。**不要**试图用"缩短等待、开盖立刻播"来提速——那正是唤醒后无声的成因。
 
 ## 性能实测（T420 / i5-2520M / Windows 10 19045）
 
@@ -330,30 +367,33 @@ if (-not $mutex.WaitOne(0)) { exit 0 }   # 已有实例在跑，本实例直接�
 | 私有内存 | 57.5 MB |
 | CPU（50 分钟累计） | 3.75 秒 |
 | 日志增长 | 约 4 KB / 次运行 |
-| 主程序体积 | 4.7 KB（无运行时打包） |
+| 主程序体积 | 24.9 KB（无运行时打包；WASAPI 直接内联，不引入 NAudio） |
 
 ## 日志格式
 
 ```
-[2026-11-21 16:13:10.874] WAKE detected, gap=9.30s
-[2026-11-21 16:13:23.518] audio ready=True, playing once (unlocked after wake, 12.6s after wake)
-[2026-11-21 16:13:24.788] PLAY open.wav (unlocked after wake) attempt 1 took 1262ms
+[2026-12-05 23:49:41.959] RESUME event, 260s since last play
+[2026-12-05 23:49:49.184]   desktop reached after 7.2s (saw lock=True)
+[2026-12-05 23:49:51.574]   audio warm-up attempt 1: ok
+[2026-12-05 23:49:53.164]   wake play #1: ok;frames=54432/54432;peak=0.9451;ms=1573;mode=float
+[2026-12-05 23:49:53.164]   wake playback succeeded=True after 1 attempts
 ```
 
 | 行 | 含义 |
 |---|---|
-| `WAKE detected, gap=Xs` | 检测到唤醒，X 是冻结时长 |
-| `audio ready=…` | 音频服务是否就绪 |
-| `playing once (…)` | 触发播放，括号里是原因（`unlocked after wake` / `no lock screen after wake`） |
-| `PLAY … took Xms` | 实际播放耗时（正常 ≈ 音频时长） |
+| `RESUME event, Xs since last play` | 收到真实 Resume（`EventType 7`），X 距上次播放的秒数 |
+| `desktop reached after Xs (saw lock=…)` | 从唤醒到"解锁进桌面"等了多久；`saw lock` 表示期间见过锁屏 |
+| `audio warm-up attempt N: …` | WASAPI 静音预热是否成功 |
+| `wake play #N: ok;frames=…;peak=…;ms=…;mode=…` | 第 N 次播放，`peak` 是端点峰值表读数，`mode` 是 direct/float |
+| `wake playback succeeded=True after N attempts` | 最终是否发出声、用了几次 |
 | `another instance already running` | 互斥锁挡住了重复实例 |
-| `ERROR play attempt N: …` | 播放异常及重试次数 |
+| `ERROR …` | 异常信息 |
 
 ## 已知限制
 
 - 只对**睡眠/休眠恢复**生效；电源策略设成"合盖不睡眠"就永远不会触发
-- 依赖 `LogonUI.exe` 判断锁屏（Windows 10/11 通用）；无密码的机器走 8 秒兜底
-- 唤醒后声卡初始化特别慢的机器，可能延迟几秒才响
+- 依赖 `LogonUI.exe` 判断锁屏（Windows 10/11 通用）；无密码的机器走 15 秒兜底
+- 唤醒后音频引擎恢复特别慢的机器，可能要等几十秒才响（最多重试 90 秒），但不会丢
 - 必须运行在用户会话里（做不成系统服务——服务态没有桌面音频会话）
 - 进程被杀后最多需要 1 分钟才被看门狗拉起
 
@@ -381,7 +421,7 @@ NAudio 功能强大，但对"播放一个 wav"来说太重——它要带 7 个�
 
 **Q：为什么 `PlaySync` 耗时正常却听不到声音？**
 
-唤醒后声卡（HDA codec）需要重新初始化，这期间播放请求可能"成功返回"但没有实际输出。这就是为什么要等解锁、要延迟、要校验耗时。
+因为耗时只能证明"数据交给了播放引擎"，不能证明"样本到了声卡并出声"。唤醒后音频引擎可能收下整段数据、按时间走完，但端点根本不渲染——此时端点峰值表（`IAudioMeterInformation::GetPeakValue`）是 `0.0000`。本项目因此改用峰值表判定成功与否，并在峰值为 0 时重试。这也是为什么"换播放 API"解决不了这个问题：winmm 和 WASAPI 都会静默吞掉数据。
 
 **Q：能改成监听 `LogonUI` 之外的方式判断解锁吗？**
 

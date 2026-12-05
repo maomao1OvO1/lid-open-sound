@@ -110,7 +110,7 @@ The audio codec needs several seconds to come back after resume. Playing right a
 
 **Q: Does it work on a desktop, or on a PC that only locks the screen?**
 
-No. It detects "resume from sleep"; a desktop has no lid, and a screen lock without sleep produces no wall-clock gap.
+No. It detects "resume from sleep"; a desktop has no lid, and locking the screen without sleeping does not raise a resume event.
 
 **Q: How do I know it is running?**
 
@@ -193,7 +193,7 @@ Every item below comes from its **public repository, its public docs, or the ins
 | Source | 0 files | 12 text files, all published |
 | Licence | MIT from 10-09 to 10-11, then proprietary EULA (badge unchanged) | MIT, LICENSE and README agree |
 | Sounds | five built-in, its own manifest note says "no clear commercial licence" | no audio shipped |
-| Detection | relies on firmware lid reports | wall-clock gap, firmware independent |
+| Detection | relies on firmware lid reports | WMI power events, no firmware needed |
 | Playback moment | plays when the lid opens | plays when the desktop appears |
 | Size | installer ~30 MB (single-file exe ~69 MB) | scripts total ~4 KB |
 | Memory | ~260 MB (its own README) | measured ~60 MB |
@@ -205,9 +205,9 @@ Every item below comes from its **public repository, its public docs, or the ins
 
 ## How it works in one paragraph
 
-**While the machine sleeps, the process is frozen but the wall clock keeps running** — so a sudden jump in the loop interval means "we just resumed". Then it waits for `LogonUI.exe` to disappear (the unlock), because the audio codec needs several seconds to come back. Before playing it checks that the stream was really delivered, using the duration of `PlaySync()`.
+**Subscribe to WMI power events so you know the machine really resumed**, then wait for `LogonUI.exe` to disappear (the unlock — the moment you reach the desktop) before playing. Playback renders straight through WASAPI and is verified with the **endpoint peak meter**: `PlaySync()`'s duration lies, the meter does not.
 
-## Why Windows power events don't work (three measured results)
+## Windows power events: which form works (four measured results)
 
 The obvious approach is `SystemEvents.PowerModeChanged`. In a hidden PowerShell process it never arrives:
 
@@ -215,54 +215,83 @@ The obvious approach is `SystemEvents.PowerModeChanged`. In a hidden PowerShell 
 |---|---|
 | `Register-ObjectEvent SystemEvents.PowerModeChanged` | only the startup line, no Suspend/Resume |
 | Hidden Form + `[System.Windows.Forms.Application]::Run($form)` to pump messages | still nothing |
-| `Register-WmiEvent Win32_PowerManagementEvent -Action` | still nothing (the `-Action` block is never scheduled while the script sits in `while { Start-Sleep }`) |
+| `Register-WmiEvent Win32_PowerManagementEvent -Action { ... }` | still nothing (the `-Action` block is never scheduled while the script sits in `while { Start-Sleep }`) |
+| **`Register-WmiEvent` without `-Action` + blocking `Wait-Event`** | ✅ **works reliably**; `EventType 7` is the Resume |
 
-It is not a configuration problem: a hidden process has no message pump, and a blocking loop starves the scheduled script block.
+Corrected conclusion: **power events do work — it is the `-Action` form that does not**. Move the main loop from a polling `while` to a blocking `Wait-Event` and the events arrive fine. That is what this project uses now.
 
-## The actual detection: wall-clock gap
+## The actual detection: WMI event + wait for the unlock
 
 ```powershell
-$lastCheck = [DateTime]::UtcNow
-while ($true) {
-    Start-Sleep -Milliseconds 700
-    $now = [DateTime]::UtcNow
-    $gap = ($now - $lastCheck).TotalSeconds
-    $lastCheck = $now
+Register-WmiEvent -Class Win32_PowerManagementEvent -SourceIdentifier 'LidOpenPower' | Out-Null
 
-    if ($gap -ge 2.2) {
-        # the process was frozen -> we just resumed from sleep
+while ($true) {
+    $e = Wait-Event -SourceIdentifier 'LidOpenPower' -Timeout 5   # block, do not poll
+    if (-not $e) { continue }
+    if ($e.SourceEventArgs.NewEvent.EventType -eq 7) {
+        # a real resume: wait for unlock, warm up, play, verify
     }
+    Remove-Event -EventIdentifier $e.EventIdentifier
 }
 ```
 
-A normal iteration takes 0.7 s. A gap of 2.2 s or more can only mean the process was frozen. No system events, no firmware reports, no per-machine quirks.
+### Why the wall-clock gap heuristic was dropped
 
-> Why not read the ACPI lid state? Because many firmwares never report lid events — the comparable tool's own FAQ admits "a few machines' firmware does not report the lid state and the feature is silently disabled". The wall-clock approach sidesteps that: if the machine can sleep and resume, it works.
+The old version treated "loop interval >= 2.2 s" as "we just resumed", which looked clever because a frozen process does leave a gap. The catch: **a busy machine, or the OS suspending this low-priority process for a moment, produces the same gap**. The script then believed it had just woken up and played at a random time.
+
+Measured from the old log: `WAKE detected` **297 times** against **8** real resumes, **137 plays in a day**. That is what "it plays at random" means. A WMI event only arrives when you actually resume, so false positives drop to zero.
 
 ## Why it waits for the unlock
 
 `LogonUI.exe` runs while the machine is locked and exits on unlock:
 
 ```
-resume detected (gap >= 2.2 s)
-  └─ poll LogonUI.exe every 500 ms
+resume event (EventType 7)
+  └─ poll LogonUI.exe every 300 ms
        ├─ lock screen seen, then LogonUI gone -> play (the desktop moment)
-       ├─ no lock screen ever appeared        -> play 8 s after resume
-       └─ nobody unlocked for 5 minutes       -> give up
+       ├─ no lock screen ever appeared        -> play 15 s after resume
+       └─ nobody unlocked for 3 minutes       -> give up
 ```
 
-The reason is the **audio codec**: right after resume, playbacks at +4 s and +7 s were inaudible, while the same file played manually worked fine. `PlaySync()` returning after 1.2 s does **not** mean the sound reached the speakers.
+The reason is the **audio engine**: right after resume, playbacks at +4 s and +7 s were inaudible while the same file played manually worked fine. Waiting for the unlock turned "first attempt is swallowed" into "first attempt succeeds" in testing (`peak=0.9451` at 7.2 s). `PlaySync()` returning after 1.2 s does **not** mean the sound reached the speakers.
 
-## Playback reliability: PlaySync duration check
+## Playback reliability: the endpoint peak meter (`PlaySync` duration is not a check)
+
+The early version decided success from how long `PlaySync` took:
 
 ```powershell
-$sw = [Diagnostics.Stopwatch]::StartNew()
-$player.PlaySync()
-$sw.Stop()
-if ($sw.ElapsedMilliseconds -ge 500) { ok } else { endpoint not ready -> retry }
+$sw = [Diagnostics.Stopwatch]::StartNew(); $player.PlaySync(); $sw.Stop()
+if ($sw.ElapsedMilliseconds -ge 500) { treat as success }
 ```
 
-`PlaySync` blocks until the whole file has been handed to the endpoint, so its duration should roughly match the file length (a 1.13 s file takes 1.2–1.4 s). A much shorter return means the endpoint accepted nothing — retry, up to 3 times.
+**That check is wrong.** Measured: after resume, `PlaySync` ran the full 1.2–1.9 s and returned without error, while the endpoint meter stayed at `0.0000` — the data was swallowed and nothing was audible.
+
+The reliable check is `IAudioMeterInformation::GetPeakValue()` (obtained via `IMMDevice.Activate`):
+
+```
+peak = 0      -> the samples never reached the endpoint, keep retrying
+peak >= 0.01  -> the endpoint is really rendering, playback succeeded
+```
+
+Current implementation: render the wav straight to the default endpoint with WASAPI (`IAudioClient` + `IAudioRenderClient`, no more winmm), sample the peak every 40 ms during playback and take the maximum.
+
+> Note: both winmm and WASAPI report a full, successful play while the engine is not rendering, so swapping the audio API does not fix silent resumes. What you need is a better **check** and a better **moment**.
+
+### The audio engine may take a long time to render after resume
+
+On this machine (ThinkPad T420 / Conexant codec): within 9 s of an S3 resume, winmm and WASAPI each tried 3 times and the peak was **always `0.0000`**; the same file, same script, played later (once the user reached the desktop, 7.2 s in) gave `peak=0.9451` on the first attempt.
+
+So the flow is:
+
+```
+resume event
+  ├─ wait for LogonUI to disappear (up to 180 s; 15 s fallback when there is no lock screen)
+  ├─ 350 ms of WASAPI silent warm-up (pull audiodg and the DAC back up)
+  ├─ play the wav and sample the peak
+  └─ peak still 0 -> retry every 4 s for up to 90 s -> plays the moment audio returns
+```
+
+That way a slow engine never loses the cue: it plays the moment the engine works.
 
 ## Single instance: named mutex
 
@@ -287,7 +316,7 @@ The watcher can be killed by an optimizer, a scanner, or a mistake (we hit this:
 
 | File | Purpose | Size |
 |---|---|---|
-| `lid-open-sound.ps1` | main watcher: gap detection + LogonUI + playback retries + mutex | 4.7 KB |
+| `lid-open-sound.ps1` | main watcher: WMI power events + LogonUI + WASAPI direct render + peak validation and retries + mutex | 24.9 KB |
 | `run_hidden.vbs` | starts the watcher hidden (used by autostart) | 0.4 KB |
 | `install.ps1` | writes HKCU autostart, registers the watchdog task, starts it | 2.9 KB |
 | `install.py` | friendly interactive installer / sound changer | 7.6 KB |
@@ -302,16 +331,16 @@ Runtime files: `events.log` (start / wake / play / errors) and `watchdog.log` (w
 
 | Constant | Value | Meaning |
 |---|---|---|
-| loop interval | 700 ms | detection resolution |
-| wake threshold | **2.2 s** | a bigger gap means "was frozen" |
-| lock poll | 500 ms | how often `LogonUI.exe` is checked |
-| no-lock fallback | 8 s | delayed play when no lock screen appears |
-| give up | 300 s | stop waiting for an unlock after 5 minutes |
-| playback check | 500 ms | shorter `PlaySync` = not really played |
-| retries | 3, 1.5 s apart | when the endpoint is not ready |
+| event wait timeout | 5 s | upper bound of the blocking `Wait-Event`; only there to poll the manual trigger flag |
+| lock poll | 300 ms | how often `LogonUI.exe` is checked |
+| unlock deadline | 180 s | past this, treat as "no lock screen" |
+| no-lock fallback | 15 s | delayed play when no lock screen appears |
+| warm-up | 350 ms | silent WASAPI stream to pull the audio engine / DAC up |
+| peak threshold | 0.01 | endpoint peak below this means "not really played" |
+| retries | every 4 s, up to 90 s | while the audio engine is not ready |
 | watchdog interval | 1 minute | smallest granularity of schtasks |
 
-Tuning notes: do not go below about 1.5 s for the wake threshold (an old machine occasionally stutters); if you want "play on lid open", drop the LogonUI logic, but you will meet the unready-codec problem again.
+Tuning notes: keep the peak threshold low enough to catch a quiet cue but not so low that engine noise counts as success. **Do not** try to speed it up by playing immediately on resume — that is exactly what makes the cue silent.
 
 ## Performance measured (T420 / i5-2520M / Windows 10 19045)
 
@@ -321,24 +350,27 @@ Tuning notes: do not go below about 1.5 s for the wake threshold (an old machine
 | private bytes | 57.5 MB |
 | CPU over 50 minutes | 3.75 s |
 | log growth | ~4 KB per run |
-| watcher size | 4.7 KB (no bundled runtime) |
+| watcher size | 24.9 KB (no bundled runtime; WASAPI inlined, no NAudio) |
 
 ## Log format
 
 ```
-[2026-11-21 16:13:10.874] WAKE detected, gap=9.30s
-[2026-11-21 16:13:23.518] audio ready=True, playing once (unlocked after wake, 12.6s after wake)
-[2026-11-21 16:13:24.788] PLAY open.wav (unlocked after wake) attempt 1 took 1262ms
+[2026-12-05 23:49:41.959] RESUME event, 260s since last play
+[2026-12-05 23:49:49.184]   desktop reached after 7.2s (saw lock=True)
+[2026-12-05 23:49:51.574]   audio warm-up attempt 1: ok
+[2026-12-05 23:49:53.164]   wake play #1: ok;frames=54432/54432;peak=0.9451;ms=1573;mode=float
+[2026-12-05 23:49:53.164]   wake playback succeeded=True after 1 attempts
 ```
 
 | Line | Meaning |
 |---|---|
-| `WAKE detected, gap=Xs` | resume detected, X = frozen duration |
-| `audio ready=…` | whether the audio service answered |
-| `playing once (…)` | playback triggered, reason in parentheses |
-| `PLAY … took Xms` | actual playback duration (≈ file length when it works) |
+| `RESUME event, Xs since last play` | a real resume (`EventType 7`), X seconds since the previous play |
+| `desktop reached after Xs (saw lock=…)` | how long the unlock took; `saw lock` means a lock screen was seen |
+| `audio warm-up attempt N: …` | whether the silent WASAPI warm-up succeeded |
+| `wake play #N: ok;frames=…;peak=…;ms=…;mode=…` | attempt N; `peak` is the endpoint meter reading |
+| `wake playback succeeded=True after N attempts` | whether it finally played, and after how many attempts |
 | `another instance already running` | mutex rejected a duplicate |
-| `ERROR play attempt N: …` | playback exception and retry count |
+| `ERROR …` | exception details |
 
 ## Known limitations
 
